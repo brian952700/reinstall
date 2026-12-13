@@ -1,11 +1,8 @@
 name: 运行主程序
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "reinstall.*"
-      - "trans.sh"
-      - ".github/workflows/run_reinstall.yml"
+permissions:
+  contents: read
 jobs:
   run:
     name: 运行主程序
@@ -16,10 +13,13 @@ jobs:
           - os: ubuntu-latest
             command: sudo bash reinstall.sh --debug --username x --password x
             command_no_username_option: sudo bash reinstall.sh --debug
+            check_exit: ""
           - os: windows-latest
             command: ./reinstall.bat --debug --username x --password x
             command_no_username_option: ./reinstall.bat --debug
+            check_exit: "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - run: |
           git config --global core.autocrlf false
@@ -27,12 +27,16 @@ jobs:
       - run: |
           # ${{ matrix.command }} centos
           ${{ matrix.command }} almalinux
+          ${{ matrix.check_exit }}
           # ${{ matrix.command }} rocky
           # ${{ matrix.command }} fedora
           # ${{ matrix.command }} oracle
           ${{ matrix.command }} ubuntu
+          ${{ matrix.check_exit }}
           ${{ matrix.command }} debian
+          ${{ matrix.check_exit }}
           ${{ matrix.command }} debian --ci
+          ${{ matrix.check_exit }}
           # ${{ matrix.command }} kali
           # ${{ matrix.command }} alpine
           # ${{ matrix.command }} opensuse
@@ -40,10 +44,14 @@ jobs:
           # ${{ matrix.command }} gentoo
 
           ${{ matrix.command_no_username_option }} netboot.xyz
+          ${{ matrix.check_exit }}
           ${{ matrix.command }} dd --img=https://cloud.debian.org/images/cloud/sid/daily/latest/debian-sid-nocloud-amd64-daily.tar.xz
+          ${{ matrix.check_exit }}
           ${{ matrix.command }} windows --image-name='Windows Server blah' --iso https://aka.ms/HCIReleaseImage
+          ${{ matrix.check_exit }}
 
           ${{ matrix.command }} reset
+          ${{ matrix.check_exit }}
 
           # 测试失败例子
           # ${{ matrix.command }} wrong-os

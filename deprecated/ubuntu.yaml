@@ -26,7 +26,8 @@ autoinstall:
       done
 
       # 生成分区信息
-      xda=$(curl -L "$confhome/get-xda.sh" | sh -s)
+      curl -fL "$confhome/get-xda.sh" -o /tmp/reinstall-get-xda.sh || exit 1
+      xda=$(sh /tmp/reinstall-get-xda.sh) || exit 1
       export xda
       curl -L "$confhome/deprecated/ubuntu-storage-early.sh" | sh -s
 

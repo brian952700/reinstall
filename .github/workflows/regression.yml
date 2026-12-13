@@ -1,0 +1,30 @@
+name: Installer regression checks
+on:
+  push:
+    paths: ['**.sh', '**.bat', '**.cfg', '**.yaml', 'logviewer.html', 'tests/**', '.github/workflows/**']
+  pull_request:
+    paths: ['**.sh', '**.bat', '**.cfg', '**.yaml', 'logviewer.html', 'tests/**', '.github/workflows/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for script in reinstall.sh trans.sh get-xda.sh log-stream.sh; do bash -n "$script"; done
+          python3 tests/regression.py --shell bash
+          node --test tests/logviewer.test.cjs
+  ash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo alpine:3.23 sh -ec '
+            apk add --no-cache python3
+            for script in trans.sh get-xda.sh log-stream.sh; do busybox ash -n "$script"; done
+            python3 tests/regression.py --shell ash
+          '

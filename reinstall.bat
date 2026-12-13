@@ -33,6 +33,11 @@ rem if not exist %tmp% (
 rem     md %tmp%
 rem )
 
+rem 已安装 Cygwin 时，取消重装不依赖地区探测。
+if /i "%~1"=="reset" (
+    call :check_cygwin_installed && goto :run_shell
+)
+
 rem 下载 geoip
 if not exist geoip (
     rem www.cloudflare.com/dash.cloudflare.com 国内访问的是美国服务器，而且部分地区被墙
@@ -166,6 +171,7 @@ call :check_cygwin_installed || (
     call :check_cygwin_installed || goto :install_cygwin_failed
 )
 
+:run_shell
 rem 在c盘根目录下执行 cygpath -ua . 会得到 /cygdrive/c，因此末尾要有 /
 for /f "delims=" %%a in ('%SystemDrive%\cygwin\bin\cygpath -ua ./') do set "thisdir=%%a"
 
@@ -235,6 +241,9 @@ exit /b 1
 
 :validate_shell_script
 %SystemDrive%\cygwin\bin\head -n 1 -- "%~1" | findstr /b /c:"#!/" >nul || exit /b 1
+%SystemDrive%\cygwin\bin\grep -Fq "SCRIPT_VERSION=" "%~1" || exit /b 1
+%SystemDrive%\cygwin\bin\dos2unix -q "%~1" || exit /b 1
+%SystemDrive%\cygwin\bin\bash -n "%~1" || exit /b 1
 exit /b 0
 
 :invalid_shell_script
