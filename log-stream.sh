@@ -17,29 +17,26 @@ for pair in $(printf '%s' "${QUERY_STRING:-}" | tr '&' ' '); do
 done
 case "$cursor" in '' | *[!0-9]*) cursor=0 ;; esac
 [ "${#cursor}" -le 9 ] || cursor=0
+cursor=$(printf '%s' "$cursor" | sed 's/^0*//')
+cursor=${cursor:-0}
 [ "$requested_session" = "$session" ] || cursor=0
 printf 'session\t%s\n' "$session"
 
-count_file=$(mktemp)
-trap 'rm -f "$count_file"' EXIT
-awk -v after="$cursor" -v count_file="$count_file" -v download="$download" '
-    NR > after {
-        if (tolower($0) ~ /password|token/)
-            print "cursor\t" NR
-        else
-            print "line\t" NR "\t" (download ? $0 : substr($0, 1, 16384))
-        fflush()
-    }
-    END { print NR > count_file }
-' "$log_file"
-last=$(cat "$count_file")
-printf 'history\t%s\n' "$last"
 if [ "$download" = 1 ]; then
-    printf 'end\n'
+    awk -v after="$cursor" '
+        NR > after {
+            if (tolower($0) ~ /password|token/)
+                print "cursor\t" NR
+            else
+                print "line\t" NR "\t" $0
+        }
+        END { print "end" }
+    ' "$log_file"
     exit 0
 fi
 
-tail -n "+$((last + 1))" -f "$log_file" | awk -v cursor="$last" '
+# tail 保持管道打开，awk 只在完整换行后推进游标，避免丢失写到一半的行。
+tail -n "+$((cursor + 1))" -f "$log_file" | awk -v cursor="$cursor" '
     {
         cursor++
         if (tolower($0) ~ /password|token/)
