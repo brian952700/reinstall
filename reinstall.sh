@@ -4592,6 +4592,20 @@ EOF
 EOF
 }
 
+rebuild_initrd() {
+    local target=$1 packed_initrd
+    packed_initrd=$(mktemp "$target.XXXXXX")
+    if ! (set -o pipefail; find . | cpio --quiet -o -H newc -R 0:0 | gzip -1 >"$packed_initrd") ||
+        ! gzip -t "$packed_initrd"; then
+        rm -f "$packed_initrd"
+        error_and_exit "Failed to rebuild initrd."
+    fi
+    if ! mv -f "$packed_initrd" "$target"; then
+        rm -f "$packed_initrd"
+        error_and_exit "Failed to replace initrd: $target"
+    fi
+}
+
 mod_initrd() {
     info "mod $nextos_distro initrd"
     install_pkg gzip cpio
@@ -4688,14 +4702,7 @@ This script is outdated, please download reinstall.sh again.
     # -c    Identical to "-H newc", use the new (SVR4)
     #       portable format.If you wish the old portable
     #       (ASCII) archive format, use "-H odc" instead.
-    local packed_initrd
-    packed_initrd=$(mktemp /reinstall-initrd.XXXXXX)
-    if ! (set -o pipefail; find . | cpio --quiet -o -H newc -R 0:0 | gzip -1 >"$packed_initrd") ||
-        ! gzip -t "$packed_initrd"; then
-        rm -f "$packed_initrd"
-        error_and_exit "Failed to rebuild initrd."
-    fi
-    mv -f "$packed_initrd" /reinstall-initrd
+    rebuild_initrd /reinstall-initrd
     cd - >/dev/null
 }
 

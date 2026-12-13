@@ -3161,7 +3161,9 @@ create_part() {
     disk_mib=$(($(get_disk_size "/dev/$xda") / 1048576))
     if [ "$distro" = windows ]; then
         minimum_mib=$((${part_size%MiB} + (size_bytes + 1048575) / 1048576 + 1))
-        is_efi && minimum_mib=$((minimum_mib + 1040))
+        if is_efi; then
+            minimum_mib=$((minimum_mib + 1040))
+        fi
     elif [ -n "$installer_part_size" ]; then
         case "$installer_part_size" in
             *GiB) minimum_mib=$((${installer_part_size%GiB} * 1024 + 1)) ;;
