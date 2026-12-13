@@ -5207,7 +5207,7 @@ if is_in_container; then
 fi
 
 # 不支持安全启动
-if is_secure_boot_enabled; then
+if [ "$distro" != reset ] && is_secure_boot_enabled; then
     error_and_exit "Please disable secure boot first."
 fi
 
