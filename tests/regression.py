@@ -167,6 +167,26 @@ create_part
         self.assertFalse((self.directory / "wiped").exists())
 
     @unittest.skipIf(ARGS.shell == "ash", "The entrypoint runs under Bash")
+    def test_help_runs_before_installation_checks(self):
+        result = subprocess.run(["bash", str(ROOT / "reinstall.sh"), "--help"],
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Usage:", result.stdout)
+
+    def test_reset_skips_network_initialization(self):
+        source = (ROOT / "reinstall.sh").read_text()
+        start = source.index('mkdir_clear "$tmp"\ninit_basearch\n')
+        end = source.index("\n# 安装必备组件", start)
+        self.run_shell("""
+mkdir_clear() { :; }
+init_basearch() { :; }
+init_bootloader_facts() { :; }
+init_confhome() { exit 99; }
+reset_and_exit() { exit 0; }
+distro=reset
+""" + source[start:end])
+
+    @unittest.skipIf(ARGS.shell == "ash", "The entrypoint runs under Bash")
     def test_full_commit_does_not_need_api(self):
         code = function("init_confhome", "reinstall.sh") + "\n" + """
 confhome=https://raw.githubusercontent.com/test/reinstall/main
