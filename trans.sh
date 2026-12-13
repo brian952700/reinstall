@@ -10,22 +10,28 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0006
 
 TRUE=0
 FALSE=1
 EFI_UUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 
 error() {
-    color='\e[31m'
-    plain='\e[0m'
-    echo -e "${color}***** ERROR *****${plain}" >&2
-    echo -e "${color}$*${plain}" >&2
+    log_message '\e[31m' '***** ERROR *****'
+    log_message '\e[31m' "$*"
+}
+
+log_message() {
+    local color=$1
+    shift
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+        printf '%b%s%b\n' "$color" "$*" '\e[0m' >&2
+    else
+        printf '%s\n' "$*" >&2
+    fi
 }
 
 info() {
-    color='\e[32m'
-    plain='\e[0m'
     local msg
 
     if [ "$1" = false ]; then
@@ -35,13 +41,11 @@ info() {
         msg=$(echo "$*" | to_upper)
     fi
 
-    echo -e "${color}***** $msg *****${plain}" >&2
+    log_message '\e[32m' "***** $msg *****"
 }
 
 warn() {
-    color='\e[33m'
-    plain='\e[0m'
-    echo -e "${color}Warning: $*${plain}" >&2
+    log_message '\e[33m' "Warning: $*"
 }
 
 error_and_exit() {
@@ -118,13 +122,22 @@ show_url_in_args() {
 }
 
 killall() {
-    # killall 是异步的，要等一下
-    local ret=0
-    if ! command killall "$@"; then
-        ret=$?
-    fi
-    sleep 5
-    return $ret
+    local ret attempt name running
+    command killall "$@" && ret=0 || ret=$?
+    [ "$ret" -eq 0 ] || return "$ret"
+    for attempt in 1 2 3 4 5; do
+        running=false
+        for name in "$@"; do
+            case "$name" in -*) continue ;; esac
+            if pidof "$name" >/dev/null; then
+                running=true
+                break
+            fi
+        done
+        $running || return 0
+        sleep 1
+    done
+    return 0
 }
 
 # 在没有设置 set +o pipefail 的情况下，限制下载大小：
@@ -210,17 +223,17 @@ create_alpine_rootfs() {
     local init_now=${2:-false}
 
     # 复制当前系统的 /etc/apk 文件夹
-    mkdir -p "$os_dir"
-    cp -a --parents /etc/apk "$os_dir"
-    rm -f "$os_dir/etc/apk/world"
+    mkdir -p "$os_dir" || return 1
+    cp -a --parents /etc/apk "$os_dir" || return 1
+    rm -f "$os_dir/etc/apk/world" || return 1
 
     # 安装 alpine
     apk add --root "$os_dir" --initdb \
-        alpine-base openssl ca-certificates
+        alpine-base openssl ca-certificates || return 1
 
     if $init_now; then
-        cp_resolv_conf "$os_dir"
-        mount_pseudo_fs "$os_dir"
+        cp_resolv_conf "$os_dir" || return 1
+        mount_pseudo_fs "$os_dir" || return 1
     fi
 }
 
@@ -248,51 +261,56 @@ create_alpine_rootfs_with_arch_install_scripts() {
 remove_alpine_rootfs() {
     local os_dir=$1
 
-    umount_pseudo_fs "$os_dir"
+    umount_pseudo_fs "$os_dir" || return 1
     rm -rf "$os_dir"
 }
 
-download_via_browser() {
+download_via_browser() (
     local url=$1
     local path=$2
 
     local os_dir=/os/alpine_for_browser
-    mkdir_clear "$os_dir"
-
-    # 安装 chromium-headless-shell npm 到硬盘，减少内存占用
-    create_alpine_rootfs "$os_dir" true
-    apk add --root "$os_dir" chromium-headless-shell npm
+    local result=1
+    local swapfile=$os_dir/swapfile
+    trap 'if [ -f "$swapfile" ]; then swapoff "$swapfile" && rm -f "$swapfile"; fi
+        if ! [ -f "$os_dir/.ready" ]; then remove_alpine_rootfs "$os_dir"; fi' EXIT
+    # 同一次安装的多个驱动下载复用环境，所有可能失败的步骤显式返回状态。
+    if ! [ -f "$os_dir/.ready" ]; then
+        mkdir_clear "$os_dir" || return 1
+        create_alpine_rootfs "$os_dir" true || return 1
+        apk add --root "$os_dir" chromium-headless-shell npm || return 1
+    fi
 
     # 添加 swap
     # 否则 512M 内存会报错 browserContext.newPage: Target crashed
-    local swapfile=$os_dir/swapfile
-    create_swap_if_ram_less_than 1024 "$swapfile"
+    create_swap_if_ram_less_than 1024 "$swapfile" || return 1
 
     # 安装 playwright
     # shellcheck disable=SC2046
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    if ! [ -f "$os_dir/.ready" ]; then
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
         chroot "$os_dir" \
         npm install \
         --no-save --no-package-lock \
         --prefix "/work" \
         $(is_in_china && echo '--registry=https://registry.npmmirror.com') \
-        playwright
+        playwright || return 1
+        wget "$confhome/download-via-browser.js" -O "$os_dir/work/download-via-browser.js" || return 1
+        touch "$os_dir/.ready" || return 1
+    fi
 
     # 下载文件
     # shellcheck disable=SC2154
-    wget "$confhome/download-via-browser.js" -O "$os_dir/work/download-via-browser.js"
-    retry 5 chroot "$os_dir" node /work/download-via-browser.js "$url" "/work/download_file"
-    cp "$os_dir/work/download_file" "$path"
-
-    # 删除 swap
-    if [ -f "$swapfile" ]; then
-        swapoff "$swapfile"
-        rm -f "$swapfile"
+    rm -f "$os_dir/work/download_file" || return 1
+    if retry 5 chroot "$os_dir" node /work/download-via-browser.js "$url" "/work/download_file" &&
+        [ -s "$os_dir/work/download_file" ] &&
+        ! is_anubis "$os_dir/work/download_file" &&
+        mv -f "$os_dir/work/download_file" "$path"; then
+        result=0
     fi
 
-    # 清理
-    remove_alpine_rootfs "$os_dir"
-}
+    return "$result"
+)
 
 get_daocloud_url() {
     local url=$1
@@ -482,12 +500,11 @@ setup_websocketd() {
     echo 'Wrong Path' >/tmp/web/index.html
     # shellcheck disable=SC2154
     wget $confhome/logviewer.html -O /tmp/web$web_path
+    wget "$confhome/log-stream.sh" -O /tmp/reinstall-log-stream.sh
 
     killall -q websocketd || true
-    # websocketd 遇到 \n 才推送，因此要转换 \r 为 \n
     websocketd --port "$web_port" --loglevel=fatal --staticdir=/tmp/web \
-        stdbuf -oL -eL \
-        sh -c "if [ \"\$PATH_INFO\" = \"$web_path\" ]; then tail -fn+0 /reinstall.log | tr '\r' '\n' | grep -Fiv -e password -e token; fi" &
+        sh /tmp/reinstall-log-stream.sh "$web_path" &
 }
 
 get_approximate_ram_size() {
@@ -503,10 +520,20 @@ get_approximate_ram_size() {
     echo "$ram_size"
 }
 
+get_available_ram_size() {
+    local available
+    available=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    if [ -n "$available" ]; then
+        echo "$available"
+    else
+        get_approximate_ram_size
+    fi
+}
+
 setup_web_if_enough_ram() {
-    total_ram=$(get_approximate_ram_size)
-    # 512内存才安装
-    if [ "$total_ram" -ge 400 ]; then
+    available_ram=$(get_available_ram_size)
+    # 为解压、包管理器和安装器保留可用内存。
+    if [ "$available_ram" -ge 400 ]; then
         # lighttpd 虽然运行占用内存少，但安装占用空间大
         # setup_lighttpd
         # setup_nginx
@@ -527,14 +554,19 @@ get_ttys() {
 }
 
 get_disk_identity() {
-    local disk=$1 attribute value
+    local disk=$1 attribute value boot_id device size
     for attribute in wwid device/wwid serial device/serial; do
         if value=$(cat "/sys/block/$disk/$attribute" 2>/dev/null) && [ -n "$value" ]; then
             printf '%s:%s' "$attribute" "$value"
             return
         fi
     done
-    return 1
+    # 无序列号的虚拟磁盘仅在同一次启动中复用内核设备路径和容量。
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    device=$(readlink -f "/sys/block/$disk") || return 1
+    size=$(cat "/sys/block/$disk/size") || return 1
+    [ -n "$boot_id" ] && [ -n "$device" ] && [ -n "$size" ] || return 1
+    printf 'boot:%s:%s:%s' "$boot_id" "$device" "$size"
 }
 
 find_xda() {
@@ -658,7 +690,7 @@ umount_all() {
     if mounts=$(mount | grep -Ew "on $regex" | awk '{print $3}' | tac); then
         for mount in $mounts; do
             echo "umount $mount"
-            umount $mount
+            umount "$mount" || return 1
         done
     fi
 }
@@ -1873,8 +1905,8 @@ get_build_threads() {
     threads_per_mb=$1
 
     threads_by_core=$(nproc)
-    threads_by_ram=$(($(get_approximate_ram_size) / threads_per_mb))
-    [ $threads_by_ram -eq 0 ] && threads_by_ram=1
+    threads_by_ram=$((($(get_available_ram_size) - 128) / threads_per_mb))
+    [ "$threads_by_ram" -gt 0 ] || threads_by_ram=1
     min $threads_by_ram $threads_by_core
 }
 
@@ -2913,6 +2945,7 @@ aria2c() {
     # --dht-entry-point=router.utorrent.com:6881 \
     retry 5 5 stdbuf -oL -eL aria2c \
         -x4 \
+        --disk-cache=8M \
         --seed-time=0 \
         --allow-overwrite=true \
         --summary-interval=0 \
@@ -2967,20 +3000,27 @@ get_link_file_size() {
     fi
 }
 
+install_image_decoder() {
+    case "$img_type_warp" in
+        xz | gzip | zstd) apk add "$img_type_warp" ;;
+        tar) apk add tar ;;
+        tar.*) apk add tar "${img_type_warp#tar.}" ;;
+        '') return 0 ;;
+        *) error_and_exit "Not supported img_type_warp: $img_type_warp" ;;
+    esac
+}
+
 pipe_extract() {
-    # alpine busybox 自带 gzip，但官方版也许性能更好
+    # 依赖须在打开目标磁盘之前安装，避免安装失败仍截断目标。
     case "$img_type_warp" in
     xz | gzip | zstd)
-        apk add $img_type_warp
         "$img_type_warp" -dc
         ;;
     tar)
-        apk add tar
         tar x -O
         ;;
     tar.*)
         type=$(echo "$img_type_warp" | cut -d. -f2)
-        apk add tar "$type"
         tar x "--$type" -O
         ;;
     '') cat ;;
@@ -2993,8 +3033,9 @@ dd_raw_with_extract() {
 
     # 用官方 wget，一来带进度条，二来自带重试功能
     apk add wget
+    install_image_decoder
 
-    if ! wget $img -O- | pipe_extract >/dev/$xda 2>/tmp/dd_stderr; then
+    if ! (set -o pipefail; wget "$img" -O- | pipe_extract >"/dev/$xda" 2>/tmp/dd_stderr); then
         # vhd 文件结尾有 512 字节额外信息，可以忽略
         if grep -iq 'No space' /tmp/dd_stderr; then
             apk add parted
@@ -3089,16 +3130,48 @@ create_part() {
     info "Create Part"
 
     # 分区工具
-    apk add parted e2fsprogs
+    apk add parted e2fsprogs wipefs
     if is_efi; then
         apk add dosfstools
     fi
 
+    # 元数据、工具和分区容量检查须在 wipefs 之前完成。
+    if [ "$distro" = windows ]; then
+        apk add ntfs-3g-progs wimlib aria2 coreutils
+        modprobe fuse ntfs3
+        if ! size_bytes=$(get_link_file_size "$iso"); then
+            warn "Could not detect ISO size. Reserving 10 GiB for the installer."
+            size_bytes=$((10 * 1024 * 1024 * 1024))
+        fi
+        case "$size_bytes" in '' | *[!0-9]*) error_and_exit "Invalid ISO size: $size_bytes" ;; esac
+        [ "$size_bytes" -gt 0 ] || error_and_exit "Empty ISO image"
+        part_size="$(((size_bytes + 1048575) / 1048576 + 200))MiB"
+    elif is_use_cloud_image || { [ "$distro" = dd ] && [ "$img_type" = qemu ]; }; then
+        apk add qemu-img
+        install_image_decoder
+        installer_part_size="$(get_cloud_image_part_size)"
+    elif [ "$distro" = ubuntu ]; then
+        if ! size_bytes=$(get_http_file_size "$iso"); then
+            size_bytes=$((3 * 1024 * 1024 * 1024))
+        fi
+        installer_part_size="$(get_part_size_mb_for_file_size_b "$size_bytes")MiB"
+    fi
+
+    local disk_mib minimum_mib=0
+    disk_mib=$(($(get_disk_size "/dev/$xda") / 1048576))
+    if [ "$distro" = windows ]; then
+        minimum_mib=$((${part_size%MiB} + (size_bytes + 1048575) / 1048576 + 1))
+        is_efi && minimum_mib=$((minimum_mib + 1040))
+    elif [ -n "$installer_part_size" ]; then
+        case "$installer_part_size" in
+            *GiB) minimum_mib=$((${installer_part_size%GiB} * 1024 + 1)) ;;
+            *MiB) minimum_mib=$((${installer_part_size%MiB} + 1)) ;;
+        esac
+    fi
+    [ "$disk_mib" -gt "$minimum_mib" ] || error_and_exit "Disk is too small for the installer layout: $disk_mib MiB."
+
     # 清除分区表
-    # https://github.com/bin456789/reinstall/issues/638
-    apk add wipefs
     wipefs -a -f /dev/$xda
-    apk del wipefs
 
     # 下面用 dd 擦除 bios_grub 分区
     # 因为硬盘同时存在 efi bios_grub 分区时
@@ -3107,11 +3180,6 @@ create_part() {
 
     # shellcheck disable=SC2154
     if [ "$distro" = windows ]; then
-        if ! size_bytes=$(get_link_file_size "$iso"); then
-            # 默认值，目前最大的 iso 小于 10g
-            size_bytes=$((10 * 1024 * 1024 * 1024))
-        fi
-
         # 按iso容量计算分区大小
         # 200m 用于驱动/文件系统自身占用 + pagefile
         # 理论上 installer 分区可以删除 boot.wim，这样就不用额外添加 200m，但是
@@ -3119,11 +3187,6 @@ create_part() {
         # 2. 下载镜像前不知道是 vista/2008，因为 --image-name 可以随便输入
         # 因此还是要额外添加 200m
         # 注意这里单位要用 MiB，因为后面的 border 要以 MiB 计算
-        part_size="$((size_bytes / 1024 / 1024 + 200))MiB"
-
-        apk add ntfs-3g-progs
-        # 虽然ntfs3不需要fuse，但wimmount需要，所以还是要保留
-        modprobe fuse ntfs3
         if is_efi; then
             # efi
             parted /dev/$xda -s -- \
@@ -3257,7 +3320,6 @@ create_part() {
     # 云镜像或者 dd qcow2
     elif is_use_cloud_image ||
         { [ "$distro" = dd ] && [ "$img_type" = qemu ]; }; then
-        installer_part_size="$(get_cloud_image_part_size)"
         # 这几个系统不使用dd，而是复制文件
         if [ "$distro" = centos ] || [ "$distro" = almalinux ] || [ "$distro" = rocky ] ||
             [ "$distro" = oracle ] || [ "$distro" = redhat ] ||
@@ -3358,13 +3420,7 @@ create_part() {
         # 对于红帽系是临时分区表，安装时除了 installer 分区，其他分区会重建为默认的大小
         # 对于ubuntu是最终分区表，因为 ubuntu 的安装器不能调整个别分区，只能重建整个分区表
         # installer 2g分区用fat格式刚好塞得下ubuntu-22.04.3 iso，而ext4塞不下或者需要改参数
-        if [ "$distro" = ubuntu ]; then
-            if ! size_bytes=$(get_http_file_size "$iso"); then
-                # 默认值，假设 iso 3g
-                size_bytes=$((3 * 1024 * 1024 * 1024))
-            fi
-            installer_part_size="$(get_part_size_mb_for_file_size_b $size_bytes)MiB"
-        else
+        if [ "$distro" != ubuntu ]; then
             # redhat
             installer_part_size=2GiB
         fi
@@ -3437,7 +3493,7 @@ umount_pseudo_fs() {
     if mounts=$(mount | grep -Ew "on $os_dir($regex)" | awk '{print $3}' | tac); then
         for mount in $mounts; do
             echo "umount $mount"
-            umount $mount
+            umount "$mount" || return 1
         done
     fi
 }
@@ -3445,15 +3501,15 @@ umount_pseudo_fs() {
 mount_pseudo_fs() {
     local os_dir=$1
 
-    mkdir -p $os_dir/proc/ $os_dir/sys/ $os_dir/dev/ $os_dir/run/
+    mkdir -p "$os_dir/proc" "$os_dir/sys" "$os_dir/dev" "$os_dir/run" || return 1
 
     # https://wiki.archlinux.org/title/Chroot#Using_chroot
-    mount -t proc /proc $os_dir/proc/
-    mount -t sysfs /sys $os_dir/sys/
-    mount --rbind /dev $os_dir/dev/
-    mount --rbind /run $os_dir/run/
+    mount -t proc /proc "$os_dir/proc" || return 1
+    mount -t sysfs /sys "$os_dir/sys" || return 1
+    mount --rbind /dev "$os_dir/dev" || return 1
+    mount --rbind /run "$os_dir/run" || return 1
     if is_efi; then
-        mount --rbind /sys/firmware/efi/efivars $os_dir/sys/firmware/efi/efivars/
+        mount --rbind /sys/firmware/efi/efivars "$os_dir/sys/firmware/efi/efivars" || return 1
     fi
 }
 
@@ -4588,13 +4644,13 @@ create_swap() {
 
     if ! grep $swapfile /proc/swaps; then
         # 用兼容 btrfs 的方式创建 swapfile
-        truncate -s 0 $swapfile
+        truncate -s 0 "$swapfile" || return 1
         # 如果分区不支持 chattr +C 会显示错误但返回值是 0
-        chattr +C $swapfile 2>/dev/null
-        fallocate -l ${swapsize}M $swapfile
-        chmod 0600 $swapfile
-        mkswap $swapfile
-        swapon $swapfile
+        chattr +C "$swapfile" 2>/dev/null || true
+        fallocate -l "${swapsize}M" "$swapfile" || return 1
+        chmod 0600 "$swapfile" || return 1
+        mkswap "$swapfile" || return 1
+        swapon "$swapfile" || return 1
     fi
 }
 
@@ -5065,7 +5121,10 @@ download_qcow() {
         # 边下载边解压，单线程下载
         # 用官方 wget ，带进度条
         apk add wget
-        wget $img -O- | pipe_extract >$qcow_file
+        install_image_decoder
+        (set -o pipefail; wget "$img" -O- | pipe_extract >"$qcow_file.part")
+        [ -s "$qcow_file.part" ] || error_and_exit "Empty cloud image"
+        mv -f "$qcow_file.part" "$qcow_file"
     else
         # 多线程下载
         download "$img" "$qcow_file"
@@ -5073,23 +5132,29 @@ download_qcow() {
 }
 
 connect_qcow() {
+    local attempt=0
     modprobe nbd nbds_max=1
     qemu-nbd -c /dev/nbd0 $qcow_file
 
     # 需要等待一下
     # https://github.com/canonical/cloud-utils/blob/main/bin/mount-image-callback
     while ! blkid /dev/nbd0; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 12 ] || error_and_exit "Timed out waiting for the cloud image partitions"
         echo "Waiting for qcow file to be mounted..."
         sleep 5
     done
 }
 
 disconnect_qcow() {
+    local attempt=0
     if [ -f /sys/block/nbd0/pid ]; then
         qemu-nbd -d /dev/nbd0
 
         # 需要等待一下
         while fuser -sm $qcow_file; do
+            attempt=$((attempt + 1))
+            [ "$attempt" -lt 12 ] || error_and_exit "Timed out waiting for the cloud image to unmount"
             echo "Waiting for qcow file to be unmounted..."
             sleep 5
         done
@@ -6811,7 +6876,7 @@ download_from_fedorapeople() {
     # 用浏览器下载
     if ! $skip_browser_download &&
         download_via_browser "$url" "$file" &&
-        ! is_anubis "$file"; then
+        [ -s "$file" ] && ! is_anubis "$file"; then
         return
     fi
 
@@ -9039,6 +9104,10 @@ trans() {
         set_max_sectors_kb_for_tencent_cloud_persist
     fi
 
+    if [ -d /os/alpine_for_browser ]; then
+        remove_alpine_rootfs /os/alpine_for_browser
+    fi
+
     # 需要用到 lsblk efibootmgr ，只要 1M 左右容量
     # 因此 alpine 不单独处理
     if is_efi; then
@@ -9142,21 +9211,10 @@ if [ "$hold" = 1 ]; then
 fi
 
 # 正式运行重装
-# shellcheck disable=SC2046,SC2194
-case 1 in
-1)
-    # ChatGPT 说这种性能最高
-    exec > >(exec tee $(get_ttys /dev/) /reinstall.log) 2>&1
-    trans
-    ;;
-2)
-    exec > >(tee $(get_ttys /dev/) /reinstall.log) 2>&1
-    trans
-    ;;
-3)
-    trans 2>&1 | tee $(get_ttys /dev/) /reinstall.log
-    ;;
-esac
+cat /proc/sys/kernel/random/uuid >/tmp/reinstall-log-session
+# shellcheck disable=SC2046
+exec > >(exec tee $(get_ttys /dev/) /reinstall.log) 2>&1
+trans
 
 if [ "$hold" = 2 ]; then
     info "hold 2"

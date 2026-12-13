@@ -10,7 +10,7 @@ confhome=https://raw.githubusercontent.com/brian952700/reinstall/main
 confhome_cn=
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0006
 
 # 记录要用到的 windows 程序，运行时输出删除 \r
 WINDOWS_EXES='cmd powershell wmic reg diskpart netsh bcdedit mountvol'
@@ -123,7 +123,7 @@ Usage: $reinstall_____ anolis      7|8|23
        Manual:         https://github.com/brian952700/reinstall
 
 EOF
-    exit 1
+    exit "${1:-1}"
 }
 
 info() {
@@ -154,10 +154,13 @@ error() {
 }
 
 echo_color_text() {
-    color="$1"
+    local color=$1
     shift
-    plain="\e[0m"
-    echo -e "$color$*$plain"
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+        printf '%b%s%b\n' "$color" "$*" '\e[0m'
+    else
+        printf '%s\n' "$*"
+    fi
 }
 
 error_and_exit() {
@@ -197,6 +200,7 @@ show_url_in_args() {
 }
 
 curl() {
+    local i ret headers status
     is_have_cmd curl || install_pkg curl
 
     # 显示 url
@@ -206,16 +210,27 @@ curl() {
     # 32位 cygwin 已停止更新，证书可能有问题，先添加 --insecure
     # centos 7 curl 不支持 --retry-connrefused --retry-all-errors
     # 因此手动 retry
-    for i in $(seq 5); do
-        if command curl --insecure --connect-timeout 10 -f "$@"; then
+    headers=$(mktemp)
+    for i in 1 2 3 4 5; do
+        if command curl --insecure --connect-timeout 10 --speed-limit 1 --speed-time 60 \
+            --dump-header "$headers" -f "$@"; then
+            rm -f "$headers"
             return
         else
             ret=$?
-            # 403 404 错误，或者达到重试次数
-            if [ $ret -eq 22 ] || [ $i -eq 5 ]; then
+            status=$(awk '/^HTTP\// {code=$2} END {print code}' "$headers")
+            if [ "$ret" -eq 22 ]; then
+                case "$status" in
+                    408 | 429 | 500 | 502 | 503 | 504) : ;;
+                    *) rm -f "$headers"; return "$ret" ;;
+                esac
+            fi
+            if [ "$i" -eq 5 ]; then
+                rm -f "$headers"
                 return $ret
             fi
-            sleep 1
+            warn "Download retry $i/4 (curl $ret, HTTP ${status:-unknown})"
+            sleep "$((i * 2))"
         fi
     done
 }
@@ -238,8 +253,11 @@ is_in_china() {
         # www.prologis.cn
         # www.autodesk.com.cn
         # www.keysight.com.cn
-        if ! _loc=$(curl -L http://www.qualcomm.cn/cdn-cgi/trace | grep '^loc=' | cut -d= -f2 | grep .); then
-            error_and_exit "Can not get location."
+        is_have_cmd curl || install_pkg curl
+        if ! _loc=$(command curl --insecure -fsSL --connect-timeout 3 --max-time 8 \
+            http://www.qualcomm.cn/cdn-cgi/trace | grep '^loc=' | cut -d= -f2 | grep .); then
+            warn "Could not detect location. Using the default download sources."
+            _loc=UNKNOWN
         fi
         echo "Location: $_loc" >&2
     fi
@@ -4596,8 +4614,8 @@ mod_initrd() {
 
     # shellcheck disable=SC2046
     # nonmatching 是精确匹配路径
-    zcat /reinstall-initrd | cpio -idm \
-        $(is_in_windows && echo --nonmatching 'dev/console' --nonmatching 'dev/null')
+    (set -o pipefail; zcat /reinstall-initrd | cpio -idm \
+        $(is_in_windows && echo --nonmatching 'dev/console' --nonmatching 'dev/null'))
 
     curl -Lo $initrd_dir/trans.sh $confhome/trans.sh
     if ! grep -iq "$SCRIPT_VERSION" $initrd_dir/trans.sh; then
@@ -4670,7 +4688,14 @@ This script is outdated, please download reinstall.sh again.
     # -c    Identical to "-H newc", use the new (SVR4)
     #       portable format.If you wish the old portable
     #       (ASCII) archive format, use "-H odc" instead.
-    find . | cpio --quiet -o -H newc -R 0:0 | gzip -1 >/reinstall-initrd
+    local packed_initrd
+    packed_initrd=$(mktemp /reinstall-initrd.XXXXXX)
+    if ! (set -o pipefail; find . | cpio --quiet -o -H newc -R 0:0 | gzip -1 >"$packed_initrd") ||
+        ! gzip -t "$packed_initrd"; then
+        rm -f "$packed_initrd"
+        error_and_exit "Failed to rebuild initrd."
+    fi
+    mv -f "$packed_initrd" /reinstall-initrd
     cd - >/dev/null
 }
 
@@ -4791,27 +4816,36 @@ init_basearch() {
 }
 
 init_confhome() {
-    # 设置 confhome
-    # 未测试
-    if false && [[ "$confhome" = http*://raw.githubusercontent.com/* ]]; then
-        repo=$(echo $confhome | cut -d/ -f4,5)
-        branch=$(echo $confhome | cut -d/ -f6)
-        # 避免脚本更新时，文件不同步造成错误
-        if [ -z "$commit" ]; then
-            commit=$(curl -L https://api.github.com/repos/$repo/git/refs/heads/$branch |
-                grep '"sha"' | grep -Eo '[0-9a-f]{40}')
+    local repo ref resolved
+    if [[ "$confhome" = https://raw.githubusercontent.com/* ]]; then
+        repo=$(printf '%s' "$confhome" | cut -d/ -f4,5)
+        ref=${commit:-${confhome##*/}}
+        if [ -n "$commit" ] && ! [[ "$commit" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            error_and_exit "--commit must be a Git commit SHA (7 to 40 hexadecimal characters)."
         fi
-        # shellcheck disable=SC2001
-        confhome=$(echo "$confhome" | sed "s/main$/$commit/")
+        if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            resolved=$ref
+        else
+            is_have_cmd curl || install_pkg curl
+            resolved=$(command curl --insecure -fsSL --connect-timeout 5 --max-time 15 \
+                "https://api.github.com/repos/$repo/commits/$ref" |
+                grep -Eo '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' | head -1 | cut -d'"' -f4) || resolved=
+        fi
+        if [[ "$resolved" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            confhome="https://raw.githubusercontent.com/$repo/$resolved"
+            info false "Resource commit: $resolved"
+        elif [ -n "$commit" ]; then
+            error_and_exit "Could not resolve --commit $commit. Use the full 40-character SHA."
+        else
+            warn "Could not pin the resource commit. Using $ref. Use --commit with a full SHA to pin it offline."
+        fi
     fi
 
-    # 设置国内代理
-    # 要在使用 wmic 前设置，否则国内机器会从国外源下载 wmic.ps1
-    # gitee 不支持ipv6
-    # jsdelivr 有12小时缓存
-    # https://github.com/XIU2/UserScript/blob/master/GithubEnhanced-High-Speed-Download.user.js#L31
     if is_in_china; then
         if [ -n "$confhome_cn" ]; then
+            if [ -n "$resolved" ]; then
+                confhome_cn="${confhome_cn%/*}/$resolved"
+            fi
             confhome=$confhome_cn
         elif [ -n "$github_proxy" ] && [[ "$confhome" = http*://raw.githubusercontent.com/* ]]; then
             confhome=${confhome/http:\/\//https:\/\/}
@@ -5079,33 +5113,6 @@ if is_in_windows; then
     done
 fi
 
-# 检查 root
-if is_in_windows; then
-    # 64位系统 + 32位cmd/cygwin，运行 openfiles 报错：目标系统必须运行 32 位的操作系统
-    if ! fltmc >/dev/null 2>&1; then
-        error_and_exit "Please run as administrator."
-    fi
-else
-    if [ "$EUID" -ne 0 ]; then
-        error_and_exit "Please run as root."
-    fi
-fi
-
-# 不支持 Live OS 下运行
-if mount | grep -q 'tmpfs on / type tmpfs'; then
-    error_and_exit "Can't run this script in Live OS."
-fi
-
-# 不支持容器虚拟化
-if is_in_container; then
-    error_and_exit "Not Supported OS in Container.\nPlease use https://github.com/LloydAsp/OsMutation"
-fi
-
-# 不支持安全启动
-if is_secure_boot_enabled; then
-    error_and_exit "Please disable secure boot first."
-fi
-
 # 整理参数
 long_opts=
 for o in ci installer debug minimal no-cloud-kernel no-auto-drivers allow-ping force-cn help \
@@ -5144,6 +5151,17 @@ fi
 eval set -- "$ORIGINAL_OPTS"
 while true; do
     case "$1" in
+    -h | --help)
+        usage_and_exit 0
+        ;;
+    --commit)
+        commit=$2
+        shift 2
+        ;;
+    --force-cn)
+        force_cn=1
+        shift
+        ;;
     -x | --debug)
         set -x
         shift
@@ -5159,6 +5177,33 @@ while true; do
     esac
 done
 
+# 检查 root
+if is_in_windows; then
+    # 64位系统 + 32位cmd/cygwin，运行 openfiles 报错：目标系统必须运行 32 位的操作系统
+    if ! fltmc >/dev/null 2>&1; then
+        error_and_exit "Please run as administrator."
+    fi
+else
+    if [ "$EUID" -ne 0 ]; then
+        error_and_exit "Please run as root."
+    fi
+fi
+
+# 不支持 Live OS 下运行
+if mount | grep -q 'tmpfs on / type tmpfs'; then
+    error_and_exit "Can't run this script in Live OS."
+fi
+
+# 不支持容器虚拟化
+if is_in_container; then
+    error_and_exit "Not Supported OS in Container.\nPlease use https://github.com/LloydAsp/OsMutation"
+fi
+
+# 不支持安全启动
+if is_secure_boot_enabled; then
+    error_and_exit "Please disable secure boot first."
+fi
+
 # 初始化重要变量
 # wmic 随时会用到
 # wmic 需要下载 wmic.ps1，需要从 confhome 得到，要先将 confhome 改成国内
@@ -5166,12 +5211,12 @@ done
 # 处理 --frpc-config 时会下载文件，因此在处理参数前就创建临时目录
 mkdir_clear "$tmp"
 init_basearch
-init_confhome
-init_bootloader_facts
-
 if [ "$distro" = reset ]; then
+    init_bootloader_facts
     reset_and_exit
 fi
+init_confhome
+init_bootloader_facts
 
 # 安装必备组件
 install_pkg curl grep

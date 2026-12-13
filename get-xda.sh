@@ -10,19 +10,36 @@ get_all_disks() {
 get_xda() {
     # 如果没找到 main_disk 或 xda
     # 返回假的值，防止意外地格式化全部盘
-    eval "$(grep -o 'extra_main_disk=[^ ]*' /proc/cmdline | sed 's/^extra_//')"
+    main_disk=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^extra_main_disk=//p' | tr -d "'\"")
 
     if [ -z "$main_disk" ]; then
         echo 'MAIN_DISK_NOT_FOUND'
         return 1
     fi
 
+    if ! printf '%s\n' "$main_disk" | grep -Eiq '^([0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'; then
+        echo 'INVALID_MAIN_DISK'
+        return 1
+    fi
+
+    matches=0
     for disk in $(get_all_disks); do
-        if fdisk -l "/dev/$disk" | grep -iq "$main_disk"; then
-            echo "$disk"
-            return
+        disk_id=$(fdisk -l "/dev/$disk" 2>/dev/null |
+            sed -n 's/^Disk identifier[^:]*: *//p' | tr -d '{}')
+        if printf '%s\n' "${disk_id#0x}" | grep -Fixq -- "$main_disk"; then
+            candidate=$disk
+            matches=$((matches + 1))
         fi
     done
+
+    if [ "$matches" -eq 1 ]; then
+        echo "$candidate"
+        return 0
+    elif [ "$matches" -gt 1 ]; then
+        echo 'Multiple disks have the same partition-table ID. Installation stopped.' >&2
+        echo 'XDA_NOT_UNIQUE'
+        return 1
+    fi
 
     echo 'XDA_NOT_FOUND'
     return 1

@@ -1,159 +1,204 @@
 <!DOCTYPE html>
-<html>
-
+<html lang="zh-CN">
 <head>
-    <title>Reinstall Logs</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Reinstall · 安装日志</title>
     <style>
-        body {
-            margin: 0;
-            padding: 0;
-            overflow: hidden;
-        }
-
-        #log-container {
-            height: calc(100vh);
-            margin: 0;
-            padding: 8px;
-            overflow-y: scroll;
-        }
-
-        #scroll-to-bottom {
-            position: fixed;
-            bottom: 24px;
-            right: 24px;
-            background-color: #0099FF;
-            color: #fff;
-            border: none;
-            cursor: pointer;
-            display: none;
-            width: 48px;
-            height: 48px;
-            border-radius: 50%;
-        }
-
-        #scroll-to-bottom:hover {
-            background-color: #00CCFF;
-        }
-
-        #scroll-to-bottom svg {
-            fill: #fff;
-        }
-
-        .done {
-            background-color: #cfc;
-        }
-
-        .error {
-            background-color: #fcc;
-        }
+        :root { color-scheme: light dark; --bg: #f5f7fa; --panel: #fff; --text: #182334; --muted: #637187; --border: #dce3eb; --accent: #2463c7; }
+        * { box-sizing: border-box; }
+        body { margin: 0; height: 100dvh; background: var(--bg); color: var(--text); font-family: "Source Sans 3", system-ui, sans-serif; display: flex; flex-direction: column; }
+        header { display: flex; align-items: center; gap: 20px; padding: 18px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
+        h1 { font-size: 19px; margin: 0; }
+        #stage { flex: 1; font-size: 14px; }
+        #connection { font-size: 13px; color: var(--muted); }
+        button { font: inherit; cursor: pointer; border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 7px; padding: 7px 12px; }
+        button:hover { border-color: var(--accent); }
+        button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+        button:disabled { opacity: .5; cursor: wait; }
+        #log-container { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px; font: 12px/1.65 "IBM Plex Mono", ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+        #log-container > div { min-height: 1.65em; }
+        footer { padding: 9px 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+        #scroll-to-bottom { position: fixed; right: 24px; bottom: 48px; color: #fff; background: var(--accent); border-color: var(--accent); }
+        [hidden] { display: none !important; }
+        body[data-state="error"] #stage { color: #c13238; }
+        body[data-state="done"] #stage { color: #16804a; }
+        @media (prefers-color-scheme: dark) { :root { --bg: #111823; --panel: #192230; --text: #e0e7f0; --muted: #9baac0; --border: #303d50; --accent: #73a8ff; } body[data-state="error"] #stage { color: #ff9196; } body[data-state="done"] #stage { color: #74d89e; } }
+        @media (max-width: 600px) { header { padding: 14px 16px; gap: 10px; flex-wrap: wrap; } #stage { order: 3; flex-basis: 100%; } #connection { margin-left: auto; } #log-container { padding: 16px; } footer { padding: 9px 16px; } }
     </style>
 </head>
-
 <body>
-    <pre id="log-container"></pre>
-    <button id="scroll-to-bottom">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-            <path d="M5 10l7 7 7-7H5z" />
-        </svg>
-    </button>
-
-    <script
-        src="https://mirrors.sustech.edu.cn/cdnjs/ajax/libs/reconnecting-websocket/1.0.0/reconnecting-websocket.min.js"
-        type="application/javascript"></script>
-
+    <header>
+        <h1>Reinstall</h1>
+        <span id="stage" role="status">等待安装日志</span>
+        <span id="connection" aria-live="polite">正在连接</span>
+        <button id="download-log" type="button">下载日志</button>
+    </header>
+    <div id="log-container" role="log" aria-label="安装日志" aria-live="off"></div>
+    <button id="scroll-to-bottom" type="button" hidden>回到最新</button>
+    <footer id="log-summary">页面保留最近 2,000 行，可下载完整日志。</footer>
     <script>
+        const MAX_LINES = 2000;
+        const MAX_PENDING = 200;
         const logContainer = document.getElementById('log-container');
-        const scrollToBottomButton = document.getElementById('scroll-to-bottom');
-        let shouldScrollToBottom = true;
+        const scrollButton = document.getElementById('scroll-to-bottom');
+        const connection = document.getElementById('connection');
+        const stage = document.getElementById('stage');
+        const downloadButton = document.getElementById('download-log');
+        const summary = document.getElementById('log-summary');
+        let session = '';
+        let cursor = 0;
+        let retryDelay = 500;
+        let socket;
+        let reconnectTimer;
+        let flushTimer;
+        let pending = [];
+        let follow = true;
+        let stopped = false;
 
-        // 缓冲区相关
-        let messageBuffer = [];
-        let flushScheduled = false;
-        const BUFFER_FLUSH_INTERVAL = 100; // 毫秒
-        const BUFFER_MAX_SIZE = 50; // 最大缓冲消息数
+        function cleanText(text) {
+            return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\r/g, '\n');
+        }
 
-        scrollToBottomButton.addEventListener('click', () => {
-            logContainer.scrollTop = logContainer.scrollHeight;
-        });
+        function updateStage(text) {
+            for (const line of text.split('\n')) {
+                if (line.includes('***** START TRANS *****')) {
+                    document.body.dataset.state = '';
+                    stage.textContent = '开始安装';
+                } else if (line.includes('***** ERROR *****')) {
+                    document.body.dataset.state = 'error';
+                    stage.textContent = '安装失败 · 请查看末尾日志';
+                } else if (line.includes('***** DONE *****')) {
+                    document.body.dataset.state = 'done';
+                    stage.textContent = '安装阶段完成';
+                } else {
+                    const title = line.match(/^\*{5} (.+) \*{5}$/);
+                    if (title && !document.body.dataset.state) stage.textContent = title[1];
+                }
+            }
+        }
+
+        function flushBuffer() {
+            clearTimeout(flushTimer);
+            flushTimer = undefined;
+            const fragment = document.createDocumentFragment();
+            for (const text of pending) {
+                for (const line of text.split('\n')) {
+                    const row = document.createElement('div');
+                    row.textContent = line.length > 4096 ? line.slice(0, 4096) + ' …' : line;
+                    fragment.appendChild(row);
+                }
+            }
+            pending = [];
+            logContainer.appendChild(fragment);
+            while (logContainer.childElementCount > MAX_LINES) logContainer.firstElementChild.remove();
+            summary.textContent = '显示最近 ' + logContainer.childElementCount.toLocaleString() + ' 行 · 下载可查看完整日志';
+            if (follow) logContainer.scrollTop = logContainer.scrollHeight;
+        }
+
+        function bufferMessage(text) {
+            const clean = cleanText(text);
+            updateStage(clean);
+            pending.push(clean);
+            if (pending.length >= MAX_PENDING) flushBuffer();
+            else if (flushTimer === undefined) flushTimer = setTimeout(flushBuffer, 80);
+        }
+
+        function connectionUrl(download = false) {
+            const url = new URL(window.location.href);
+            url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+            url.search = '';
+            url.hash = '';
+            url.searchParams.set('cursor', download ? '0' : String(cursor));
+            url.searchParams.set('session', session);
+            if (download) url.searchParams.set('download', '1');
+            return url.toString();
+        }
+
+        function parseRecord(data) {
+            const match = data.match(/^(line|cursor|session|history)\t([^\t]*)(?:\t([\s\S]*))?$/);
+            return match ? { type: match[1], value: match[2], text: match[3] || '' } : null;
+        }
+
+        function connect() {
+            if (stopped) return;
+            connection.textContent = '正在连接';
+            socket = new WebSocket(connectionUrl());
+            socket.onopen = () => { retryDelay = 500; connection.textContent = '已连接'; };
+            socket.onmessage = event => {
+                const record = parseRecord(event.data);
+                if (!record) return;
+                if (record.type === 'session') {
+                    if (session !== record.value) {
+                        session = record.value;
+                        cursor = 0;
+                        pending = [];
+                        clearTimeout(flushTimer);
+                        flushTimer = undefined;
+                        logContainer.replaceChildren();
+                        document.body.dataset.state = '';
+                        stage.textContent = '等待安装日志';
+                    }
+                } else if (record.type === 'line' || record.type === 'cursor') {
+                    const next = Number(record.value);
+                    if (!Number.isSafeInteger(next) || next <= cursor) return;
+                    cursor = next;
+                    if (record.type === 'line') bufferMessage(record.text);
+                }
+            };
+            socket.onerror = () => socket.close();
+            socket.onclose = () => {
+                flushBuffer();
+                connection.textContent = '连接中断 · 正在重连';
+                if (!stopped) reconnectTimer = setTimeout(connect, retryDelay);
+                retryDelay = Math.min(retryDelay * 2, 10000);
+            };
+        }
 
         logContainer.addEventListener('scroll', () => {
-            const isAtBottom = Math.ceil(logContainer.scrollTop + logContainer.clientHeight) >= logContainer.scrollHeight;
-            if (isAtBottom) {
-                scrollToBottomButton.style.display = 'none';
-            } else {
-                scrollToBottomButton.style.display = 'block';
-            }
-
-            shouldScrollToBottom = isAtBottom;
+            follow = logContainer.scrollTop + logContainer.clientHeight >= logContainer.scrollHeight - 24;
+            scrollButton.hidden = follow;
+        });
+        scrollButton.addEventListener('click', () => {
+            follow = true;
+            logContainer.scrollTop = logContainer.scrollHeight;
+            scrollButton.hidden = true;
         });
 
-        // 刷新缓冲区到 DOM
-        function flushBuffer() {
-            if (messageBuffer.length === 0) {
-                flushScheduled = false;
-                return;
-            }
-
-            // 批量更新文本内容
-            const batchText = messageBuffer.join('\n');
-            logContainer.textContent += '\n' + batchText;
-
-            // 检查状态变化（优先级：error > done > start）
-            if (batchText.includes('***** ERROR *****')) {
-                document.body.className = 'error';
-            } else if (batchText.includes('***** DONE *****')) {
-                document.body.className = 'done';
-            } else if (batchText.includes('***** START TRANS *****')) {
-                document.body.className = '';
-            }
-
-            // 自动滚动
-            if (shouldScrollToBottom) {
-                logContainer.scrollTop = logContainer.scrollHeight;
-            }
-
-            // 清空缓冲区
-            messageBuffer = [];
-            flushScheduled = false;
-        }
-
-        // 调度刷新
-        function scheduleFlush() {
-            if (!flushScheduled) {
-                flushScheduled = true;
-                requestAnimationFrame(() => {
-                    setTimeout(flushBuffer, BUFFER_FLUSH_INTERVAL);
-                });
-            }
-        }
-
-        // 添加消息到缓冲区
-        function bufferMessage(message) {
-            messageBuffer.push(message);
-
-            // 如果缓冲区满了，立即刷新
-            if (messageBuffer.length >= BUFFER_MAX_SIZE) {
-                if (flushScheduled) {
-                    // 取消之前的调度，立即刷新
-                    flushScheduled = false;
+        downloadButton.addEventListener('click', () => {
+            downloadButton.disabled = true;
+            const chunks = [];
+            const downloadSocket = new WebSocket(connectionUrl(true));
+            let complete = false;
+            const timeout = setTimeout(() => downloadSocket.close(), 120000);
+            downloadSocket.onmessage = event => {
+                if (event.data === 'end') {
+                    complete = true;
+                    const url = URL.createObjectURL(new Blob(chunks, { type: 'text/plain;charset=utf-8' }));
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = 'reinstall.log';
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    downloadSocket.close();
+                    return;
                 }
-                flushBuffer();
-            } else {
-                scheduleFlush();
-            }
-        }
-
-        var ws = new ReconnectingWebSocket(window.location.href.replace(/^http/, 'ws'));
-        ws.onopen = function () {
-            bufferMessage('WebSocket Connected.');
-        };
-        ws.onclose = function () {
-            bufferMessage('WebSocket Disconnected.');
-        };
-        ws.onmessage = function (event) {
-            bufferMessage(event.data);
-        };
+                const record = parseRecord(event.data);
+                if (record && record.type === 'line') chunks.push(cleanText(record.text) + '\n');
+            };
+            downloadSocket.onerror = () => downloadSocket.close();
+            downloadSocket.onclose = () => {
+                clearTimeout(timeout);
+                downloadButton.disabled = false;
+                if (!complete) connection.textContent = '日志下载中断 · 请重试';
+            };
+        });
+        window.addEventListener('pagehide', () => {
+            stopped = true;
+            clearTimeout(reconnectTimer);
+            if (socket) socket.close();
+        });
+        connect();
     </script>
 </body>
-
 </html>
