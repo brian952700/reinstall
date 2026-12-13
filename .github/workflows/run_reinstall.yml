@@ -1,11 +1,8 @@
 name: 运行主程序
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "reinstall.*"
-      - "trans.sh"
-      - ".github/workflows/run_reinstall.yml"
+permissions:
+  contents: read
 jobs:
   run:
     name: 运行主程序
@@ -20,6 +17,7 @@ jobs:
             command: ./reinstall.bat --debug --username x --password x
             command_no_username_option: ./reinstall.bat --debug
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - run: |
           git config --global core.autocrlf false
