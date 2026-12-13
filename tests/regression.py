@@ -3,9 +3,12 @@ import argparse
 import os
 from pathlib import Path
 import re
+import select
 import shlex
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -213,6 +216,40 @@ init_confhome
         self.assertIn("cursor\t2", result.stdout)
         self.assertIn("x" * 20000, result.stdout)
         self.assertTrue(result.stdout.endswith("end\n"))
+
+    def test_live_log_waits_for_complete_lines(self):
+        log = self.directory / "log"
+        log.write_text("one\npart")
+        (self.directory / "session").write_text("session-one")
+        stream = (ROOT / "log-stream.sh").read_text()
+        stream = stream.replace("log_file=/reinstall.log", 'log_file="$TEST_DIR/log"')
+        stream = stream.replace("/tmp/reinstall-log-session", '"$TEST_DIR/session"')
+        env = os.environ.copy()
+        env.update(TEST_DIR=str(self.directory), PATH_INFO="/view",
+                   QUERY_STRING="session=session-one&cursor=0001")
+        process = subprocess.Popen(SHELL + ["-c", "set -- /view\n" + stream], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True)
+        try:
+            ready, _, _ = select.select([process.stdout], [], [], 3)
+            self.assertTrue(ready, "No session handshake")
+            output = os.read(process.stdout.fileno(), 65536)
+            time.sleep(0.2)
+            ready, _, _ = select.select([process.stdout], [], [], 0)
+            if ready:
+                output += os.read(process.stdout.fileno(), 65536)
+            self.assertNotIn(b"line\t2", output)
+            with log.open("a") as file:
+                file.write("ial\n")
+            deadline = time.monotonic() + 4
+            while b"line\t2\tpartial\n" not in output and time.monotonic() < deadline:
+                ready, _, _ = select.select([process.stdout], [], [], 0.2)
+                if ready:
+                    output += os.read(process.stdout.fileno(), 65536)
+            self.assertIn(b"line\t2\tpartial\n", output)
+        finally:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.communicate(timeout=5)
 
 
 if __name__ == "__main__":
