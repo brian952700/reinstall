@@ -74,6 +74,17 @@ img_type_warp=gzip
 dd_raw_with_extract
 """)), success=False)
 
+    def test_pack_failure_keeps_original_initrd(self):
+        target = self.directory / "initrd"
+        target.write_text("original-initrd")
+        self.run_shell(function("rebuild_initrd", "reinstall.sh") + "\n" + """
+cpio() { cat >/dev/null; printf broken-archive; return 2; }
+error_and_exit() { exit 1; }
+cd "$TEST_DIR"
+rebuild_initrd "$TEST_DIR/initrd"
+""", success=False)
+        self.assertEqual(target.read_text(), "original-initrd")
+
     def disk_selector(self, duplicate):
         (self.directory / "cmdline").write_text("extra_main_disk=1234abcd\n")
         selector = function("get_xda", "get-xda.sh").replace("/proc/cmdline", '"$TEST_DIR/cmdline"')
@@ -103,30 +114,32 @@ is_have_cmd() { return 0; }
 error_and_exit() { echo "$*" >&2; exit 1; }
 get_config() { command cat "$TEST_DIR/$1"; }
 set_config() { printf '%s' "$2" >"$TEST_DIR/$1"; }
-sfdisk() { echo "0x$table_id"; }
+sfdisk() { echo "0x$mock_table_id"; }
 readlink() { echo /sys/devices/mock/block/vda; }
 cat() {
     case "$1" in
-        /proc/sys/kernel/random/boot_id) echo "$boot_id" ;;
+        /proc/sys/kernel/random/boot_id) echo "$mock_boot_id" ;;
         /sys/block/vda/size) echo 20971520 ;;
         /sys/*) return 1 ;;
         *) command cat "$@" ;;
     esac
 }
 main_disk=1234abcd
-table_id=1234abcd
-boot_id=boot-one
+mock_table_id=1234abcd
+mock_boot_id=boot-one
 find_xda
-table_id=87654321
+mock_table_id=87654321
 find_xda
 [ "$xda" = vda ]
+echo repartitioned-ok
 """))
 
     def test_serialless_disk_can_retry_after_repartitioning(self):
         self.run_shell(self.identity_code())
 
     def test_serialless_identity_does_not_cross_boots(self):
-        self.run_shell(self.identity_code() + "\nboot_id=boot-two\nfind_xda\n", success=False)
+        result = self.run_shell(self.identity_code() + "\nmock_boot_id=boot-two\nfind_xda\n", success=False)
+        self.assertIn("repartitioned-ok", result.stdout)
 
     def test_browser_failure_remains_failure_in_conditional(self):
         root = self.directory / "browser"
